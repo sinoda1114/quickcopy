@@ -7,7 +7,7 @@ QuickCopyは、macOSのメニューバーに常駐するコピー補助アプリ
 1. 他のアプリでテキストをドラッグ選択する
 2. マウスを離す
 3. 2秒以内に右ダブルクリックする
-4. QuickCopyがCommand + Cを送信する
+4. QuickCopyがCommand + Cを送信し、クリップボードが更新されたら「Copied」と表示する
 
 ## ビルド
 
@@ -22,6 +22,12 @@ make bundle
 ```
 
 ビルド時にシンプルなアプリ登録用アイコンも生成され、`.app`に組み込まれます。
+
+## テスト
+
+```sh
+make test
+```
 
 ## 起動
 
@@ -40,6 +46,8 @@ make run
 
 設定画面に出てこない場合は、`+` ボタンから `/Applications/QuickCopy.app` を直接選択してください。
 古い `.build/QuickCopy.app` や `~/Applications/QuickCopy.app` を許可していた場合は、いったん削除して `/Applications/QuickCopy.app` を追加し直すのがおすすめです。
+
+署名は証明書を使わない簡易署名です。ビルドし直すと別のアプリとして扱われるため、設定画面でオンのままでも権限が効かなくなることがあります。その場合は、アクセシビリティの一覧からQuickCopyを削除して追加し直してください。
 
 ## メニュー
 

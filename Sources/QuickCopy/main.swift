@@ -1,10 +1,8 @@
 import AppKit
 import ApplicationServices
+import QuickCopyCore
 
-private enum CopyMode: String {
-    case safe
-    case normal
-
+private extension CopyMode {
     var menuTitle: String {
         switch self {
         case .safe:
@@ -15,27 +13,19 @@ private enum CopyMode: String {
     }
 }
 
-private enum TrackingState {
-    case idle
-    case mouseDown
-    case dragging
-    case copyArmed
-    case copied
-}
-
 @MainActor
-private final class QuickCopyController: NSObject, NSApplicationDelegate, @unchecked Sendable {
+private final class QuickCopyController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let defaults = UserDefaults.standard
     private var eventMonitor: Any?
     private var armTimer: Timer?
+    private var confirmTimer: Timer?
     private var feedbackTimer: Timer?
     private var copiedToastWindow: NSPanel?
-    private var mouseDownLocation: NSPoint?
-    private var state: TrackingState = .idle
+    private var tracker = CopyTracker()
 
-    private let dragThreshold: CGFloat = 8
     private let copyArmDuration: TimeInterval = 2
+    private let copyConfirmDuration: TimeInterval = 2
 
     private var isEnabled: Bool {
         get {
@@ -47,10 +37,10 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         set {
             defaults.set(newValue, forKey: "isEnabled")
             if !newValue {
-                resetState()
+                armTimer?.invalidate()
+                tracker.reset()
             }
             updateStatusIcon()
-            rebuildMenu()
         }
     }
 
@@ -60,7 +50,6 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         }
         set {
             defaults.set(newValue.rawValue, forKey: "copyMode")
-            rebuildMenu()
         }
     }
 
@@ -68,7 +57,9 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         NSApp.setActivationPolicy(.accessory)
         statusItem.length = NSStatusItem.squareLength
         updateStatusIcon()
-        rebuildMenu()
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
         installEventMonitor()
         if !hasAccessibilityPermission(prompt: true) {
             showPermissionDialog()
@@ -80,6 +71,7 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
             NSEvent.removeMonitor(eventMonitor)
         }
         armTimer?.invalidate()
+        confirmTimer?.invalidate()
         feedbackTimer?.invalidate()
         copiedToastWindow?.close()
     }
@@ -87,94 +79,92 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
     private func installEventMonitor() {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown]
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            DispatchQueue.main.async {
-                self?.handle(event)
-            }
+            self?.handle(event)
         }
     }
 
     private func handle(_ event: NSEvent) {
-        guard isEnabled, hasAccessibilityPermission(prompt: false) else {
+        guard isEnabled else {
             return
         }
 
+        let previousState = tracker.state
         switch event.type {
         case .leftMouseDown:
-            handleMouseDown(event)
-        case .rightMouseDown:
-            handleTriggerMouseDown(event)
+            tracker.leftMouseDown(at: NSEvent.mouseLocation)
         case .leftMouseDragged:
-            handleMouseDragged(event)
+            tracker.leftMouseDragged(to: NSEvent.mouseLocation)
         case .leftMouseUp:
-            handleMouseUp(event)
+            handleMouseUp()
+        case .rightMouseDown:
+            handleRightMouseDown(event)
         default:
             break
         }
-    }
 
-    private func handleMouseDown(_ event: NSEvent) {
-        if case .copyArmed = state {
-            return
-        }
-
-        mouseDownLocation = NSEvent.mouseLocation
-        state = .mouseDown
-        updateStatusIcon()
-    }
-
-    private func handleTriggerMouseDown(_ event: NSEvent) {
-        guard case .copyArmed = state, event.clickCount == 2 else {
-            return
-        }
-
-        performCopyIfModeMatches(event)
-    }
-
-    private func handleMouseDragged(_ event: NSEvent) {
-        guard let start = mouseDownLocation else {
-            return
-        }
-
-        let current = NSEvent.mouseLocation
-        let distance = hypot(current.x - start.x, current.y - start.y)
-        if distance >= dragThreshold {
-            state = .dragging
+        if tracker.state != previousState {
             updateStatusIcon()
         }
     }
 
-    private func handleMouseUp(_ event: NSEvent) {
-        guard case .dragging = state else {
-            if case .mouseDown = state {
-                resetState()
-            }
+    private func handleMouseUp() {
+        guard tracker.state == .dragging else {
+            tracker.leftMouseUp()
+            return
+        }
+        guard hasAccessibilityPermission(prompt: false) else {
+            tracker.reset()
             return
         }
 
-        armCopyWindow()
-    }
-
-    private func armCopyWindow() {
-        state = .copyArmed
-        mouseDownLocation = nil
+        tracker.leftMouseUp()
         armTimer?.invalidate()
         armTimer = Timer.scheduledTimer(withTimeInterval: copyArmDuration, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.resetState()
+            MainActor.assumeIsolated {
+                self?.tracker.armExpired()
+                self?.updateStatusIcon()
             }
         }
-        updateStatusIcon()
     }
 
-    private func performCopyIfModeMatches(_ event: NSEvent) {
-        if copyMode == .safe && !event.modifierFlags.contains(.option) {
+    private func handleRightMouseDown(_ event: NSEvent) {
+        let shouldCopy = tracker.rightMouseDown(
+            clickCount: event.clickCount,
+            optionPressed: event.modifierFlags.contains(.option),
+            mode: copyMode
+        )
+        guard shouldCopy else {
             return
         }
 
         armTimer?.invalidate()
-        state = .copied
+        let changeCount = NSPasteboard.general.changeCount
         sendCommandC()
-        showCopiedFeedback()
+        waitForCopy(since: changeCount)
+    }
+
+    /// 選択が無いと Command + C を送ってもコピーされないため、クリップボードの更新を待ってから完了を表示する。
+    private func waitForCopy(since changeCount: Int) {
+        let deadline = Date(timeIntervalSinceNow: copyConfirmDuration)
+        confirmTimer?.invalidate()
+        confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkCopy(since: changeCount, deadline: deadline)
+            }
+        }
+    }
+
+    private func checkCopy(since changeCount: Int, deadline: Date) {
+        if NSPasteboard.general.changeCount != changeCount {
+            tracker.copyConfirmed()
+            showCopiedFeedback()
+        } else if Date() >= deadline {
+            tracker.copyTimedOut()
+        } else {
+            return
+        }
+        confirmTimer?.invalidate()
+        updateStatusIcon()
     }
 
     private func sendCommandC() {
@@ -189,13 +179,13 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
     }
 
     private func showCopiedFeedback() {
-        setStatusSymbol(name: "checkmark.circle.fill", accessibilityDescription: "コピーしました")
         showCopiedToast()
         feedbackTimer?.invalidate()
         feedbackTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: false) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.hideCopiedToast()
-                self?.resetState()
+                self?.tracker.feedbackEnded()
+                self?.updateStatusIcon()
             }
         }
     }
@@ -289,16 +279,10 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
             context.duration = 0.12
             panel.animator().alphaValue = 0
         } completionHandler: {
-            panel.close()
+            MainActor.assumeIsolated {
+                panel.close()
+            }
         }
-    }
-
-    private func resetState() {
-        state = .idle
-        mouseDownLocation = nil
-        armTimer?.invalidate()
-        armTimer = nil
-        updateStatusIcon()
     }
 
     private func updateStatusIcon() {
@@ -316,8 +300,8 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         }
 
         button.contentTintColor = nil
-        switch state {
-        case .copyArmed:
+        switch tracker.state {
+        case .armed:
             setStatusSymbol(name: "bolt.circle.fill", accessibilityDescription: "コピー待機中")
         case .copied:
             setStatusSymbol(name: "checkmark.circle.fill", accessibilityDescription: "コピーしました")
@@ -336,8 +320,8 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         button.image = image
     }
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
 
         let toggleItem = NSMenuItem(
             title: isEnabled ? "QuickCopy: オン" : "QuickCopy: オフ",
@@ -396,8 +380,6 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         )
         quitItem.target = self
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
     private func hasAccessibilityPermission(prompt: Bool) -> Bool {
@@ -413,11 +395,12 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
         alert.addButton(withTitle: "再チェック")
         alert.addButton(withTitle: "あとで")
 
+        // 常駐アプリは自動では前面にならず、ダイアログがほかのウィンドウに隠れる。
+        NSApp.activate(ignoringOtherApps: true)
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             openAccessibilitySettings()
         case .alertSecondButtonReturn:
-            rebuildMenu()
             if !hasAccessibilityPermission(prompt: false) {
                 showPermissionDialog()
             }
@@ -439,9 +422,7 @@ private final class QuickCopyController: NSObject, NSApplicationDelegate, @unche
     }
 
     @objc private func checkPermission() {
-        if hasAccessibilityPermission(prompt: true) {
-            rebuildMenu()
-        } else {
+        if !hasAccessibilityPermission(prompt: true) {
             showPermissionDialog()
         }
     }
@@ -465,6 +446,9 @@ private enum QuickCopyMain {
         let app = NSApplication.shared
         let delegate = QuickCopyController()
         app.delegate = delegate
-        app.run()
+        // app.delegate は弱参照のため、最適化で先に解放されないようにする。
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
