@@ -11,9 +11,14 @@ let package = Package(
         .executable(name: "QuickCopy", targets: ["QuickCopy"])
     ],
     targets: [
+        .target(name: "QuickCopyCore"),
         .executableTarget(
             name: "QuickCopy",
-            path: "Sources/QuickCopy"
+            dependencies: ["QuickCopyCore"]
+        ),
+        .testTarget(
+            name: "QuickCopyCoreTests",
+            dependencies: ["QuickCopyCore"]
         )
     ]
 )
